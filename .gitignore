@@ -1,0 +1,6 @@
+.DS_Store
+Mover.app/
+*.o
+*.swp
+build/
+DerivedData/
