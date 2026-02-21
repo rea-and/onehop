@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 
 @main
-struct MoverApp: App {
+struct OneHopApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     
     var body: some Scene {
@@ -25,7 +25,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         
         if let button = statusItem.button {
             // Try to set image, fallback to text if fails (debugging visibility)
-            if let image = NSImage(systemSymbolName: "m.circle.fill", accessibilityDescription: "Mover") {
+            if let image = NSImage(systemSymbolName: "m.circle.fill", accessibilityDescription: "OneHop") {
                 button.image = image
             } else {
                 button.title = "M"

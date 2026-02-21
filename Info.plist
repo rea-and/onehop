@@ -3,11 +3,11 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key>
-    <string>Mover</string>
+    <string>OneHop</string>
     <key>CFBundleIdentifier</key>
-    <string>com.andrea.mover</string>
+    <string>com.andrea.onehop</string>
     <key>CFBundleName</key>
-    <string>Mover</string>
+    <string>OneHop</string>
     <key>CFBundleShortVersionString</key>
     <string>1.0</string>
     <key>CFBundleVersion</key>
@@ -19,6 +19,6 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>Mover needs to control Finder to move selected files.</string>
+    <string>OneHop needs to control Finder to move selected files.</string>
 </dict>
 </plist>

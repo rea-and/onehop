@@ -61,7 +61,7 @@ class ProgressWindowController: NSObject {
             
             window = NSWindow(contentViewController: hostingController)
             window?.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-            window?.title = "Mover Operations"
+            window?.title = "OneHop Operations"
             window?.setContentSize(NSSize(width: 350, height: 250))
             window?.center()
             window?.isReleasedWhenClosed = false

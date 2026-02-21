@@ -1,6 +1,6 @@
-# Mover
+# OneHop
 
-Mover is a lightweight macOS utility designed to streamline file organization. It allows you to move selected files and folders from Finder to a pre-defined destination with a single click from your menu bar.
+OneHop is a lightweight macOS utility designed to streamline file organization. It allows you to move selected files and folders from Finder to a pre-defined destination with a single click from your menu bar.
 
 ## Features
 
@@ -19,19 +19,19 @@ Mover is a lightweight macOS utility designed to streamline file organization. I
 
 ### Setup
 
-1. **Set Destination**: Right-click the Mover icon (m-circle) in the menu bar and select **Settings...**.
+1. **Set Destination**: Right-click the OneHop icon (m-circle) in the menu bar and select **Settings...**.
 2. **Choose Folder**: Click "Select..." to pick your default destination folder.
 3. **Save**: Click "Done".
 
 ### Usage
 
 1. **Select**: Highlight one or more files or folders in any Finder window.
-2. **Move**: Left-click the Mover icon in the menu bar.
-3. **Monitor**: The "Mover Operations" window will appear, showing progress and completion status.
+2. **Move**: Left-click the OneHop icon in the menu bar.
+3. **Monitor**: The "OneHop Operations" window will appear, showing progress and completion status.
 
 ## Project Structure
 
-- `Sources/MoverApp.swift`: Main application entry point and menu bar lifecycle management.
+- `Sources/OneHopApp.swift`: Main application entry point and menu bar lifecycle management.
 - `Sources/FinderIntegrator.swift`: Handles communication with macOS Finder via AppleScript to retrieve user selection.
 - `Sources/OperationsManager.swift`: Manages the state and execution of asynchronous move tasks.
 - `Sources/ProgressWindow.swift`: SwiftUI-based floating window for progress feedback.

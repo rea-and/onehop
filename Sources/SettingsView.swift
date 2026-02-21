@@ -5,7 +5,7 @@ struct SettingsView: View {
     
     var body: some View {
         VStack(spacing: 20) {
-            Text("Mover Settings")
+            Text("OneHop Settings")
                 .font(.headline)
             
             VStack(alignment: .leading) {
