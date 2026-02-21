@@ -63,6 +63,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.terminate(nil)
     }
     
+    enum CollisionDecision {
+        case overwrite
+        case skip
+        case cancel
+    }
+    
+    private let moveQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 3
+        queue.name = "com.onehop.moveQueue"
+        return queue
+    }()
+    
     func moveFiles() {
         let destination = destinationFolder
         
@@ -71,60 +84,212 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         
-        // 1. Get paths synchronously (fast enough usually, or could be async but Finder needs main thread access sometimes? 
-        // AppleScript execution is safe on background usually, but let's keep it clean)
-        // Actually, Finder selection retrieval should happen quickly.
+        // CRITICAL: Capture selection ON THE MAIN THREAD immediately
+        let selectionResult = FinderIntegrator.getSelectedFilePaths()
         
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            
-            let selectionResult = FinderIntegrator.getSelectedFilePaths()
-            
-            switch selectionResult {
-            case .failure(let error):
-                DispatchQueue.main.async {
-                    self.handleMoveError(error)
+        switch selectionResult {
+        case .failure(let error):
+            self.handleMoveError(error)
+        case .success(let paths):
+            let operation = MoveOperation(
+                paths: paths,
+                destination: destination,
+                manager: progressController.manager,
+                showProgress: { [weak self] in
+                    self?.progressController.show()
+                },
+                collisionHandler: { [weak self] fileName in
+                    return self?.showCollisionAlert(fileName: fileName) ?? .skip
                 }
-            case .success(let paths):
-                // 2. Start Task
-                let taskId = self.progressController.manager.startTask(destination: destination, files: paths)
+            )
+            moveQueue.addOperation(operation)
+        }
+    }
+    
+    // MoveOperation class to encapsulate a single move task
+    class MoveOperation: Operation {
+        let paths: [String]
+        let destination: String
+        let manager: OperationsManager
+        let showProgress: () -> Void
+        let collisionHandler: (String) -> CollisionDecision
+        
+        private var taskId: UUID?
+        
+        init(paths: [String], destination: String, manager: OperationsManager, showProgress: @escaping () -> Void, collisionHandler: @escaping (String) -> CollisionDecision) {
+            self.paths = paths
+            self.destination = destination
+            self.manager = manager
+            self.showProgress = showProgress
+            self.collisionHandler = collisionHandler
+            super.init()
+        }
+        
+        override func main() {
+            if isCancelled { return }
+            
+            let totalBytes = calculateTotalSize(paths: paths)
+            let tid = manager.startTask(destination: destination, files: paths, totalBytes: totalBytes)
+            self.taskId = tid
+            
+            DispatchQueue.main.async {
+                self.showProgress()
+            }
+            
+            let fileManager = FileManager.default
+            let destURL = URL(fileURLWithPath: destination)
+            var completedFiles = 0
+            var completedBytes: Int64 = 0
+            
+            moveLoop: for path in paths {
+                if isCancelled { break }
                 
-                DispatchQueue.main.async {
-                    self.progressController.show()
+                let srcURL = URL(fileURLWithPath: path)
+                let fileName = srcURL.lastPathComponent
+                let targetURL = destURL.appendingPathComponent(fileName)
+                let fileSize = (try? fileManager.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
+                
+                manager.updateTask(id: tid, currentItem: "Moving \(fileName)...", completed: completedFiles, completedBytes: completedBytes)
+                
+                guard fileManager.fileExists(atPath: srcURL.path) else {
+                    completedFiles += 1
+                    completedBytes += fileSize
+                    continue
                 }
                 
-                // 3. Perform Moves
-                let fileManager = FileManager.default
-                let destURL = URL(fileURLWithPath: destination)
-                var completed = 0
-                
-                for path in paths {
-                    let srcURL = URL(fileURLWithPath: path)
-                    let fileName = srcURL.lastPathComponent
-                    let targetURL = destURL.appendingPathComponent(fileName)
+                if fileManager.fileExists(atPath: targetURL.path) {
+                    let decision = collisionHandler(fileName)
                     
-                    self.progressController.manager.updateTask(id: taskId, currentItem: "Moving \(fileName)...", completed: completed)
-                    
-                    do {
-                        // Check if exists
-                        if fileManager.fileExists(atPath: targetURL.path) {
-                            print("Target exists: \(fileName)")
-                            // Skip or Error? For now skip/log.
-                        } else {
-                            try fileManager.moveItem(at: srcURL, to: targetURL)
-                            print("Moved: \(fileName)")
+                    switch decision {
+                    case .skip:
+                        completedFiles += 1
+                        completedBytes += fileSize
+                        continue moveLoop
+                    case .cancel:
+                        break moveLoop
+                    case .overwrite:
+                        do {
+                            try fileManager.removeItem(at: targetURL)
+                        } catch {
+                            completedFiles += 1
+                            completedBytes += fileSize
+                            continue moveLoop
                         }
-                    } catch {
-                        print("Failed to move \(fileName): \(error)")
                     }
-                    
-                    completed += 1
-                    self.progressController.manager.updateTask(id: taskId, currentItem: "Done \(fileName)", completed: completed)
                 }
                 
-                self.progressController.manager.completeTask(id: taskId)
+                do {
+                    if isOnSameVolume(url1: srcURL, url2: destURL) {
+                        try fileManager.moveItem(at: srcURL, to: targetURL)
+                        completedBytes += fileSize
+                    } else {
+                        try moveWithProgress(from: srcURL, to: targetURL, tid: tid, currentCompletedBytes: completedBytes)
+                        completedBytes += fileSize
+                    }
+                } catch {
+                    print("Failed to move \(fileName): \(error)")
+                    completedBytes += fileSize
+                }
+                
+                completedFiles += 1
+                manager.updateTask(id: tid, currentItem: "Done \(fileName)", completed: completedFiles, completedBytes: completedBytes)
+            }
+            
+            manager.completeTask(id: tid)
+        }
+        
+        private func calculateTotalSize(paths: [String]) -> Int64 {
+            let fileManager = FileManager.default
+            var total: Int64 = 0
+            for path in paths {
+                if let attrs = try? fileManager.attributesOfItem(atPath: path) {
+                    total += attrs[.size] as? Int64 ?? 0
+                }
+            }
+            return total
+        }
+        
+        private func isOnSameVolume(url1: URL, url2: URL) -> Bool {
+            let values1 = try? url1.resourceValues(forKeys: [.volumeIdentifierKey])
+            let values2 = try? url2.resourceValues(forKeys: [.volumeIdentifierKey])
+            return values1?.volumeIdentifier?.isEqual(values2?.volumeIdentifier) ?? false
+        }
+        
+        private func moveWithProgress(from src: URL, to dst: URL, tid: UUID, currentCompletedBytes: Int64) throws {
+            let fileManager = FileManager.default
+            let bufferSize = 1024 * 1024 // 1MB chunks
+            
+            guard let inputStream = InputStream(url: src) else {
+                throw NSError(domain: "OneHop", code: 1, userInfo: nil)
+            }
+            guard let outputStream = OutputStream(url: dst, append: false) else {
+                throw NSError(domain: "OneHop", code: 2, userInfo: nil)
+            }
+            
+            inputStream.open()
+            outputStream.open()
+            defer {
+                inputStream.close()
+                outputStream.close()
+            }
+            
+            let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+            defer { buffer.deallocate() }
+            
+            var bytesWrittenTotal: Int64 = 0
+            
+            while inputStream.hasBytesAvailable {
+                if isCancelled { break }
+                let bytesRead = inputStream.read(buffer, maxLength: bufferSize)
+                if bytesRead < 0 { throw inputStream.streamError ?? NSError(domain: "OneHop", code: 3, userInfo: nil) }
+                if bytesRead == 0 { break }
+                
+                var offset = 0
+                while offset < bytesRead {
+                    if isCancelled { break }
+                    let written = outputStream.write(buffer.advanced(by: offset), maxLength: bytesRead - offset)
+                    if written < 0 { throw outputStream.streamError ?? NSError(domain: "OneHop", code: 4, userInfo: nil) }
+                    offset += written
+                    bytesWrittenTotal += Int64(written)
+                    manager.updateTaskProgress(id: tid, completedBytes: currentCompletedBytes + bytesWrittenTotal)
+                }
+            }
+            
+            if !isCancelled {
+                let attrs = try fileManager.attributesOfItem(atPath: src.path)
+                try fileManager.setAttributes(attrs, ofItemAtPath: dst.path)
+                try fileManager.removeItem(at: src)
             }
         }
+    }
+    
+    private func showCollisionAlert(fileName: String) -> CollisionDecision {
+        let semaphore = DispatchSemaphore(value: 0)
+        var decision: CollisionDecision = .skip
+        
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.messageText = "File already exists"
+            alert.informativeText = "A file named \"\(fileName)\" already exists in the destination folder. What would you like to do?"
+            alert.addButton(withTitle: "Overwrite") // First button (default)
+            alert.addButton(withTitle: "Skip")      // Second button
+            alert.addButton(withTitle: "Cancel")    // Third button
+            
+            let response = alert.runModal()
+            
+            if response == .alertFirstButtonReturn {
+                decision = .overwrite
+            } else if response == .alertSecondButtonReturn {
+                decision = .skip
+            } else {
+                decision = .cancel
+            }
+            
+            semaphore.signal()
+        }
+        
+        semaphore.wait()
+        return decision
     }
     
     func handleMoveError(_ error: FinderError) {

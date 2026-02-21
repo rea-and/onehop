@@ -12,16 +12,24 @@ struct FinderIntegrator {
         // 1. Get Selected Paths using AppleScript
         let scriptSource = """
         tell application "Finder"
-            set theSelection to selection
+            set theSelection to (selection as list)
             if theSelection is {} then
                 return "NO_SELECTION"
             end if
             
             set pathList to {}
             repeat with theItem in theSelection
-                set end of pathList to POSIX path of (theItem as alias)
+                try
+                    set end of pathList to POSIX path of (theItem as alias)
+                on error
+                    -- Skip items that can't be converted to alias
+                end try
             end repeat
             
+            if count of pathList is 0 then
+                return "NO_SELECTION"
+            end if
+
             set AppleScript's text item delimiters to "|||"
             return pathList as string
         end tell
@@ -52,6 +60,9 @@ struct FinderIntegrator {
         }
         
         let paths = resultString.components(separatedBy: "|||")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            
         return .success(paths)
     }
 }

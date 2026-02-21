@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 
 struct ProgressViewUI: View {
     @ObservedObject var manager: OperationsManager
@@ -34,7 +35,11 @@ struct ProgressViewUI: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Spacer()
-                            Text("\(task.completedFiles)/\(task.totalFiles)")
+                            if task.totalBytes > 0 {
+                                Text(task.formattedByteProgress)
+                            } else {
+                                Text("\(task.completedFiles)/\(task.totalFiles)")
+                            }
                         }
                         .font(.caption)
                         .foregroundColor(.secondary)
@@ -53,6 +58,23 @@ struct ProgressViewUI: View {
 class ProgressWindowController: NSObject {
     var window: NSWindow?
     let manager = OperationsManager()
+    private var cancellables = Set<AnyCancellable>()
+    
+    override init() {
+        super.init()
+        
+        // Observe tasks to automatically close window when complete
+        manager.$tasks
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] tasks in
+                if tasks.isEmpty && self?.window?.isVisible == true {
+                    // Slight delay to allow the last completion state to be seen
+                    // Note: OperationsManager.completeTask already has a 1s delay
+                    self?.window?.close()
+                }
+            }
+            .store(in: &cancellables)
+    }
     
     func show() {
         if window == nil {
