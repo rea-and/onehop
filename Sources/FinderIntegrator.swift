@@ -3,35 +3,22 @@ import AppKit
 
 enum FinderError: Error {
     case noSelection
+    case notPermitted
     case scriptError(String)
 }
 
 struct FinderIntegrator {
     
     static func getSelectedFilePaths() -> Result<[String], FinderError> {
-        // 1. Get Selected Paths using AppleScript
+        // Ask for URLs rather than aliases: coercing to an alias follows symlinks, which would
+        // move the folder that a link points to instead of the link.
         let scriptSource = """
         tell application "Finder"
-            set theSelection to (selection as list)
-            if theSelection is {} then
-                return "NO_SELECTION"
-            end if
-            
-            set pathList to {}
-            repeat with theItem in theSelection
-                try
-                    set end of pathList to POSIX path of (theItem as alias)
-                on error
-                    -- Skip items that can't be converted to alias
-                end try
+            set urlList to {}
+            repeat with theItem in (selection as list)
+                set end of urlList to URL of theItem
             end repeat
-            
-            if count of pathList is 0 then
-                return "NO_SELECTION"
-            end if
-
-            set AppleScript's text item delimiters to "|||"
-            return pathList as string
+            return urlList
         end tell
         """
         
@@ -42,27 +29,24 @@ struct FinderIntegrator {
         
         let output = script.executeAndReturnError(&error)
         
-        if let error = error {
-             let errorMessage = error[NSAppleScript.errorMessage] as? String ?? "Unknown AppleScript error"
-             print("AppleScript Error: \(errorMessage)")
-             return .failure(.scriptError(errorMessage))
+        if let error {
+            // errAEEventNotPermitted
+            if error[NSAppleScript.errorNumber] as? Int == -1743 {
+                return .failure(.notPermitted)
+            }
+            return .failure(.scriptError(error[NSAppleScript.errorMessage] as? String ?? "Unknown AppleScript error"))
         }
-        
-        guard let resultString = output.stringValue else {
-            print("AppleScript returned no string output")
-            return .failure(.scriptError("No output from AppleScript"))
-        }
-        
-        print("AppleScript Raw Output: \(resultString)")
-        
-        if resultString == "NO_SELECTION" {
-            return .failure(.noSelection)
-        }
-        
-        let paths = resultString.components(separatedBy: "|||")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            
+
+        guard output.numberOfItems > 0 else { return .failure(.noSelection) }
+        let paths = (1...output.numberOfItems).compactMap { path(fromFinderURL: output.atIndex($0)?.stringValue) }
+        guard !paths.isEmpty else { return .failure(.noSelection) }
+
         return .success(paths)
+    }
+
+    /// Items without a file, such as "Computer", have no usable URL.
+    static func path(fromFinderURL string: String?) -> String? {
+        guard let string, let url = URL(string: string), url.isFileURL, !url.path.isEmpty else { return nil }
+        return url.path
     }
 }

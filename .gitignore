@@ -4,3 +4,4 @@ OneHop.app/
 *.swp
 build/
 DerivedData/
+.build/

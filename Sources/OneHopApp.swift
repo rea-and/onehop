@@ -4,7 +4,7 @@ import AppKit
 @main
 struct OneHopApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
-    
+
     var body: some Scene {
         Settings {
             EmptyView()
@@ -12,312 +12,220 @@ struct OneHopApp: App {
     }
 }
 
-class AppDelegate: NSObject, NSApplicationDelegate {
-    var statusItem: NSStatusItem!
-    var settingsWindow: NSWindow?
-    var progressController = ProgressWindowController()
-    @AppStorage("destinationFolder") private var destinationFolder: String = ""
-    
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        print("Application did finish launching")
-        // Create status bar item
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        
-        if let button = statusItem.button {
-            // Try to set image, fallback to text if fails (debugging visibility)
-            if let image = NSImage(systemSymbolName: "m.circle.fill", accessibilityDescription: "OneHop") {
-                button.image = image
-            } else {
-                button.title = "M"
-            }
-            button.action = #selector(handleButtonClick(_:))
-            button.target = self
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        }
-    }
-    
-    @objc func handleButtonClick(_ sender: NSStatusBarButton) {
-        guard let event = NSApp.currentEvent else { return }
-        
-        if event.type == .rightMouseUp || (event.type == .leftMouseUp && event.modifierFlags.contains(.control)) {
-            // Right click / Control Click -> Show Menu
-            showMenu(sender)
-        } else if event.type == .leftMouseUp {
-            // Left click -> Move Files
-            moveFiles()
-        }
-    }
-    
-    func showMenu(_ sender: NSStatusBarButton) {
-        let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "Settings...", action: #selector(openSettings), keyEquivalent: ","))
-        menu.addItem(NSMenuItem.separator())
-        menu.addItem(NSMenuItem(title: "Quit", action: #selector(terminateApp), keyEquivalent: "q"))
-        
-        statusItem.menu = menu
-        sender.performClick(nil) // Trigger the menu
-        statusItem.menu = nil // specific trick: set menu, click, remove menu to handling right click popup correctly
-    }
-    
-    @objc func terminateApp() {
-        NSApp.terminate(nil)
-    }
-    
-    enum CollisionDecision {
-        case overwrite
-        case skip
-        case cancel
-    }
-    
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem!
+    private var settingsWindow: NSWindow?
+    private let progressController = ProgressWindowController()
+    private let store = DestinationStore()
+    private lazy var hotKey = HotKey { [weak self] in self?.moveToDefault() }
+
+    private var activeOperations: [MoveOperation] = []
+    private var lastMove: [PlannedMove] = []
+    private var quitWhenIdle = false
+
     private let moveQueue: OperationQueue = {
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 3
         queue.name = "com.onehop.moveQueue"
+        queue.qualityOfService = .userInitiated
         return queue
     }()
-    
-    func moveFiles() {
-        let destination = destinationFolder
-        
-        if destination.isEmpty {
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+
+        if let button = statusItem.button {
+            button.image = NSImage(systemSymbolName: "m.circle.fill", accessibilityDescription: "OneHop")
+            button.toolTip = "Click to move the Finder selection. Right-click for more."
+            button.action = #selector(handleButtonClick(_:))
+            button.target = self
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+
+        if UserDefaults.standard.bool(forKey: HotKey.enabledKey) {
+            hotKey.setEnabled(true)
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if activeOperations.isEmpty { return .terminateNow }
+        if !quitWhenIdle && Alerts.confirmQuit(activeMoves: activeOperations.count) {
+            // The moves may have finished while the alert was open.
+            if activeOperations.isEmpty { return .terminateNow }
+            quitWhenIdle = true
+            activeOperations.forEach { $0.cancel() }
+        }
+        return .terminateCancel
+    }
+
+    // MARK: - Menu
+
+    @objc private func handleButtonClick(_ sender: NSStatusBarButton) {
+        guard let event = NSApp.currentEvent else { return }
+        if event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
+            showMenu(sender)
+        } else {
+            moveToDefault()
+        }
+    }
+
+    private func showMenu(_ sender: NSStatusBarButton) {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        if !store.folders.isEmpty {
+            menu.addItem(withTitle: "Move Selection To", action: nil, keyEquivalent: "").isEnabled = false
+            for folder in store.folders {
+                let item = addItem(FileManager.default.displayName(atPath: folder), #selector(moveToFolder(_:)), to: menu)
+                item.representedObject = folder
+                item.toolTip = folder
+                item.indentationLevel = 1
+                item.state = folder == store.defaultFolder ? .on : .off
+            }
+        }
+        addItem("Move Selection to Other Folder…", #selector(moveToOtherFolder), to: menu)
+        menu.addItem(.separator())
+
+        let undoTitle = lastMove.isEmpty ? "Undo Last Move" : "Undo Last Move (\(lastMove.count) item\(lastMove.count == 1 ? "" : "s"))"
+        addItem(undoTitle, #selector(undoLastMove), to: menu).isEnabled = !lastMove.isEmpty
+        menu.addItem(.separator())
+
+        addItem("Settings…", #selector(openSettings), key: ",", to: menu)
+        addItem("Quit OneHop", #selector(quit), key: "q", to: menu)
+
+        // Attaching the menu only for this click keeps the left click free for moving.
+        statusItem.menu = menu
+        sender.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    @discardableResult
+    private func addItem(_ title: String, _ action: Selector, key: String = "", to menu: NSMenu) -> NSMenuItem {
+        let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+        item.target = self
+        return item
+    }
+
+    @objc private func quit() {
+        NSApp.terminate(nil)
+    }
+
+    // MARK: - Moving
+
+    private func moveToDefault() {
+        guard let folder = store.defaultFolder else {
             openSettings()
             return
         }
-        
-        // CRITICAL: Capture selection ON THE MAIN THREAD immediately
-        let selectionResult = FinderIntegrator.getSelectedFilePaths()
-        
-        switch selectionResult {
-        case .failure(let error):
-            self.handleMoveError(error)
+        moveSelection(to: URL(fileURLWithPath: folder))
+    }
+
+    @objc private func moveToFolder(_ sender: NSMenuItem) {
+        guard let folder = sender.representedObject as? String else { return }
+        moveSelection(to: URL(fileURLWithPath: folder))
+    }
+
+    @objc private func moveToOtherFolder() {
+        // Read the selection first, because choosing a folder can take a while.
+        guard let paths = selectedPaths(), let folder = FolderPicker.pick() else { return }
+        move(paths, to: folder)
+    }
+
+    private func moveSelection(to folder: URL) {
+        guard isUsable(folder), let paths = selectedPaths() else { return }
+        move(paths, to: folder)
+    }
+
+    private func move(_ paths: [String], to folder: URL) {
+        guard isUsable(folder) else { return }
+        // A second click while a move is running must not move the same items twice.
+        let busy = Set(activeOperations.flatMap { $0.items.map(\.source.path) })
+        let items = MoveOperation.plan(paths: paths, destination: folder).filter { !busy.contains($0.source.path) }
+        guard !items.isEmpty else { return }
+        start(items, title: "Moving to \(FileManager.default.displayName(atPath: folder.path))", isUndo: false)
+    }
+
+    @objc private func undoLastMove() {
+        let items = lastMove
+        guard !items.isEmpty else { return }
+        lastMove = []
+        start(items, title: "Undoing last move", isUndo: true)
+    }
+
+    private func start(_ items: [PlannedMove], title: String, isUndo: Bool) {
+        guard !quitWhenIdle else { return }
+        let operation = MoveOperation(
+            items: items,
+            title: title,
+            isUndo: isUndo,
+            manager: progressController.manager,
+            collisionHandler: Alerts.askAboutCollision(name:)
+        )
+        operation.completionBlock = { [weak self, unowned operation] in
+            let result = operation.result
+            let remaining = operation.remaining
+            let id = ObjectIdentifier(operation)
+            DispatchQueue.main.async { self?.finished(id, result: result, remaining: remaining, isUndo: isUndo) }
+        }
+        activeOperations.append(operation)
+        moveQueue.addOperation(operation)
+    }
+
+    private func finished(_ id: ObjectIdentifier, result: MoveResult, remaining: [PlannedMove], isUndo: Bool) {
+        activeOperations.removeAll { ObjectIdentifier($0) == id }
+        if isUndo {
+            // Keep what couldn't be undone, unless a newer move has taken its place.
+            if lastMove.isEmpty { lastMove = remaining.filter { FileMover.itemExists(at: $0.source) } }
+        } else if !result.undo.isEmpty {
+            lastMove = result.undo
+        }
+        if quitWhenIdle && activeOperations.isEmpty { NSApp.terminate(nil) }
+    }
+
+    private func selectedPaths() -> [String]? {
+        switch FinderIntegrator.getSelectedFilePaths() {
         case .success(let paths):
-            let operation = MoveOperation(
-                paths: paths,
-                destination: destination,
-                manager: progressController.manager,
-                showProgress: { [weak self] in
-                    self?.progressController.show()
-                },
-                collisionHandler: { [weak self] fileName in
-                    return self?.showCollisionAlert(fileName: fileName) ?? .skip
-                }
+            return paths
+        case .failure(.noSelection):
+            Alerts.show(title: "No items selected", message: "Select files or folders in Finder, then try again.")
+        case .failure(.notPermitted):
+            Alerts.show(
+                title: "OneHop can't access Finder",
+                message: "Allow OneHop to control Finder in System Settings > Privacy & Security > Automation."
             )
-            moveQueue.addOperation(operation)
+        case .failure(.scriptError(let message)):
+            Alerts.show(title: "The Finder selection couldn't be read", message: message)
         }
+        return nil
     }
-    
-    // MoveOperation class to encapsulate a single move task
-    class MoveOperation: Operation {
-        let paths: [String]
-        let destination: String
-        let manager: OperationsManager
-        let showProgress: () -> Void
-        let collisionHandler: (String) -> CollisionDecision
-        
-        private var taskId: UUID?
-        
-        init(paths: [String], destination: String, manager: OperationsManager, showProgress: @escaping () -> Void, collisionHandler: @escaping (String) -> CollisionDecision) {
-            self.paths = paths
-            self.destination = destination
-            self.manager = manager
-            self.showProgress = showProgress
-            self.collisionHandler = collisionHandler
-            super.init()
+
+    private func isUsable(_ folder: URL) -> Bool {
+        guard FileMover.isDirectory(folder) else {
+            Alerts.show(
+                title: "“\(folder.lastPathComponent)” isn't available",
+                message: "The folder may have been moved or deleted, or its drive may be disconnected."
+            )
+            return false
         }
-        
-        override func main() {
-            if isCancelled { return }
-            
-            let totalBytes = calculateTotalSize(paths: paths)
-            let tid = manager.startTask(destination: destination, files: paths, totalBytes: totalBytes)
-            self.taskId = tid
-            
-            DispatchQueue.main.async {
-                self.showProgress()
-            }
-            
-            let fileManager = FileManager.default
-            let destURL = URL(fileURLWithPath: destination)
-            var completedFiles = 0
-            var completedBytes: Int64 = 0
-            
-            moveLoop: for path in paths {
-                if isCancelled { break }
-                
-                let srcURL = URL(fileURLWithPath: path)
-                let fileName = srcURL.lastPathComponent
-                let targetURL = destURL.appendingPathComponent(fileName)
-                let fileSize = (try? fileManager.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
-                
-                manager.updateTask(id: tid, currentItem: "Moving \(fileName)...", completed: completedFiles, completedBytes: completedBytes)
-                
-                guard fileManager.fileExists(atPath: srcURL.path) else {
-                    completedFiles += 1
-                    completedBytes += fileSize
-                    continue
-                }
-                
-                if fileManager.fileExists(atPath: targetURL.path) {
-                    let decision = collisionHandler(fileName)
-                    
-                    switch decision {
-                    case .skip:
-                        completedFiles += 1
-                        completedBytes += fileSize
-                        continue moveLoop
-                    case .cancel:
-                        break moveLoop
-                    case .overwrite:
-                        do {
-                            try fileManager.removeItem(at: targetURL)
-                        } catch {
-                            completedFiles += 1
-                            completedBytes += fileSize
-                            continue moveLoop
-                        }
-                    }
-                }
-                
-                do {
-                    if isOnSameVolume(url1: srcURL, url2: destURL) {
-                        try fileManager.moveItem(at: srcURL, to: targetURL)
-                        completedBytes += fileSize
-                    } else {
-                        try moveWithProgress(from: srcURL, to: targetURL, tid: tid, currentCompletedBytes: completedBytes)
-                        completedBytes += fileSize
-                    }
-                } catch {
-                    print("Failed to move \(fileName): \(error)")
-                    completedBytes += fileSize
-                }
-                
-                completedFiles += 1
-                manager.updateTask(id: tid, currentItem: "Done \(fileName)", completed: completedFiles, completedBytes: completedBytes)
-            }
-            
-            manager.completeTask(id: tid)
+        guard FileManager.default.isWritableFile(atPath: folder.path) else {
+            Alerts.show(title: "“\(folder.lastPathComponent)” is read-only", message: "You don't have permission to add items to this folder.")
+            return false
         }
-        
-        private func calculateTotalSize(paths: [String]) -> Int64 {
-            let fileManager = FileManager.default
-            var total: Int64 = 0
-            for path in paths {
-                if let attrs = try? fileManager.attributesOfItem(atPath: path) {
-                    total += attrs[.size] as? Int64 ?? 0
-                }
-            }
-            return total
-        }
-        
-        private func isOnSameVolume(url1: URL, url2: URL) -> Bool {
-            let values1 = try? url1.resourceValues(forKeys: [.volumeIdentifierKey])
-            let values2 = try? url2.resourceValues(forKeys: [.volumeIdentifierKey])
-            return values1?.volumeIdentifier?.isEqual(values2?.volumeIdentifier) ?? false
-        }
-        
-        private func moveWithProgress(from src: URL, to dst: URL, tid: UUID, currentCompletedBytes: Int64) throws {
-            let fileManager = FileManager.default
-            let bufferSize = 1024 * 1024 // 1MB chunks
-            
-            guard let inputStream = InputStream(url: src) else {
-                throw NSError(domain: "OneHop", code: 1, userInfo: nil)
-            }
-            guard let outputStream = OutputStream(url: dst, append: false) else {
-                throw NSError(domain: "OneHop", code: 2, userInfo: nil)
-            }
-            
-            inputStream.open()
-            outputStream.open()
-            defer {
-                inputStream.close()
-                outputStream.close()
-            }
-            
-            let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
-            defer { buffer.deallocate() }
-            
-            var bytesWrittenTotal: Int64 = 0
-            
-            while inputStream.hasBytesAvailable {
-                if isCancelled { break }
-                let bytesRead = inputStream.read(buffer, maxLength: bufferSize)
-                if bytesRead < 0 { throw inputStream.streamError ?? NSError(domain: "OneHop", code: 3, userInfo: nil) }
-                if bytesRead == 0 { break }
-                
-                var offset = 0
-                while offset < bytesRead {
-                    if isCancelled { break }
-                    let written = outputStream.write(buffer.advanced(by: offset), maxLength: bytesRead - offset)
-                    if written < 0 { throw outputStream.streamError ?? NSError(domain: "OneHop", code: 4, userInfo: nil) }
-                    offset += written
-                    bytesWrittenTotal += Int64(written)
-                    manager.updateTaskProgress(id: tid, completedBytes: currentCompletedBytes + bytesWrittenTotal)
-                }
-            }
-            
-            if !isCancelled {
-                let attrs = try fileManager.attributesOfItem(atPath: src.path)
-                try fileManager.setAttributes(attrs, ofItemAtPath: dst.path)
-                try fileManager.removeItem(at: src)
-            }
-        }
+        return true
     }
-    
-    private func showCollisionAlert(fileName: String) -> CollisionDecision {
-        let semaphore = DispatchSemaphore(value: 0)
-        var decision: CollisionDecision = .skip
-        
-        DispatchQueue.main.async {
-            let alert = NSAlert()
-            alert.messageText = "File already exists"
-            alert.informativeText = "A file named \"\(fileName)\" already exists in the destination folder. What would you like to do?"
-            alert.addButton(withTitle: "Overwrite") // First button (default)
-            alert.addButton(withTitle: "Skip")      // Second button
-            alert.addButton(withTitle: "Cancel")    // Third button
-            
-            let response = alert.runModal()
-            
-            if response == .alertFirstButtonReturn {
-                decision = .overwrite
-            } else if response == .alertSecondButtonReturn {
-                decision = .skip
-            } else {
-                decision = .cancel
-            }
-            
-            semaphore.signal()
-        }
-        
-        semaphore.wait()
-        return decision
-    }
-    
-    func handleMoveError(_ error: FinderError) {
-        let alert = NSAlert()
-        switch error {
-        case .noSelection:
-            alert.messageText = "No items selected"
-            alert.informativeText = "Please select files or folders in Finder to move."
-        case .scriptError(let message):
-            alert.messageText = "Move Failed"
-            alert.informativeText = message
-        }
-        alert.runModal()
-    }
-    
-    @objc func openSettings() {
+
+    // MARK: - Settings
+
+    @objc private func openSettings() {
         if settingsWindow == nil {
-            let view = SettingsView()
-            let hostingController = NSHostingController(rootView: view)
-            
-            settingsWindow = NSWindow(contentViewController: hostingController)
-            settingsWindow?.title = "Mover Settings"
-            settingsWindow?.setContentSize(NSSize(width: 400, height: 200))
-            settingsWindow?.styleMask = [.titled, .closable, .miniaturizable]
-            settingsWindow?.center()
-            settingsWindow?.isReleasedWhenClosed = false
+            let view = SettingsView(store: store) { [weak self] in self?.hotKey.setEnabled($0) ?? false }
+            let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+            window.title = "OneHop Settings"
+            window.styleMask = [.titled, .closable]
+            window.isReleasedWhenClosed = false
+            window.center()
+            settingsWindow = window
         }
-        
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
