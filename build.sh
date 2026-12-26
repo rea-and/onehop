@@ -12,18 +12,21 @@ mkdir -p "OneHop.app/Contents/Resources"
 # Copy Info.plist
 cp "Info.plist" "OneHop.app/Contents/"
 
-ARCH="$(uname -m)"
-if [[ "$ARCH" == "arm64" ]]; then
-  TARGET="arm64-apple-macosx13.0"
-elif [[ "$ARCH" == "x86_64" ]]; then
-  TARGET="x86_64-apple-macosx13.0"
-else
-  echo "Unsupported architecture: $ARCH"
-  exit 1
-fi
-
-# Compile Swift files
-swiftc -O Sources/*.swift -o "OneHop.app/Contents/MacOS/OneHop" -target "$TARGET"
+# Compile for this Mac by default. Set ARCHS="arm64 x86_64" for a universal app.
+ARCHS="${ARCHS:-$(uname -m)}"
+BINARY="OneHop.app/Contents/MacOS/OneHop"
+SLICES_DIR="$(mktemp -d)"
+trap 'rm -rf "$SLICES_DIR"' EXIT
+SLICES=()
+for ARCH in $ARCHS; do
+  case "$ARCH" in
+    arm64|x86_64) ;;
+    *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
+  esac
+  swiftc -O Sources/*.swift -o "$SLICES_DIR/$ARCH" -target "$ARCH-apple-macosx13.0"
+  SLICES+=("$SLICES_DIR/$ARCH")
+done
+lipo -create "${SLICES[@]}" -output "$BINARY"
 
 # Sign the app. Ad-hoc by default, which is enough to run it on this Mac.
 # To distribute it, set SIGN_IDENTITY to a "Developer ID Application" certificate and notarize the result.

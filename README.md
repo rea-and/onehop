@@ -28,7 +28,15 @@ OneHop is a small macOS menu bar app. Select files in Finder, click the icon, an
 
 ## Install
 
-OneHop is built from source. You need macOS 13 or later and Xcode or its Command Line Tools.
+You need macOS 13 or later, on Apple silicon or Intel.
+
+1. Download the DMG from the [latest release](https://github.com/rea-and/onehop/releases/latest).
+2. Open it and drag **OneHop** to **Applications**.
+3. Open OneHop. The app is not notarized by Apple, so macOS blocks it the first time. Go to **System Settings > Privacy & Security**, scroll down and click **Open Anyway**.
+
+### Build from source
+
+You need Xcode or its Command Line Tools.
 
 ```bash
 git clone https://github.com/rea-and/onehop.git
@@ -96,6 +104,8 @@ The tests need Xcode. Some of them mount small temporary disk images to check mo
 ```bash
 SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./build.sh
 ```
+
+`./make-dmg.sh` builds a universal app and packs it into `build/OneHop-<version>.dmg`. It accepts the same `SIGN_IDENTITY`.
 
 ## License
 
